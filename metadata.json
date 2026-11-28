@@ -1,0 +1,6 @@
+{
+  "name": "Revista Movimento",
+  "description": "Leitor editorial responsivo da Revista Movimento (movimentorevista.com.br) para celular, tablet e desktop.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
