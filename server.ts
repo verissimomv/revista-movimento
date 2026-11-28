@@ -103,6 +103,21 @@ async function startServer() {
     res.json({ ok: true, source: MOVIMENTO_ORIGIN });
   });
 
+  // Explicit Web App Manifest routes (supports both .webmanifest and .json with proper MIME type)
+  app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res) => {
+    const candidates = [
+      path.resolve(__dirname, 'dist', 'manifest.webmanifest'),
+      path.resolve(__dirname, 'public', 'manifest.webmanifest'),
+    ];
+    const manifestPath = candidates.find((p) => fs.existsSync(p));
+    if (!manifestPath) {
+      return res.status(404).json({ error: 'Manifesto não encontrado.' });
+    }
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.sendFile(manifestPath);
+  });
+
   // Categories list
   app.get('/api/categories', async (_req, res) => {
     const cacheKey = 'categories:top';

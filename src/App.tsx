@@ -13,6 +13,8 @@ import { CompactArticleRow, FeatureArticleCard, LeadStoryCard } from './componen
 import { ArticleReader } from './components/ArticleReader';
 import { Header } from './components/Header';
 import { MobileBottomNav } from './components/MobileBottomNav';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SearchModal } from './components/SearchModal';
 import { SectionsDrawer } from './components/SectionsDrawer';
 import {
@@ -381,6 +383,7 @@ export default function App() {
           onClose={() => setSearchOpen(false)}
           onSelectArticle={openArticle}
         />
+        <OfflineIndicator />
       </>
     );
   }
@@ -493,6 +496,8 @@ export default function App() {
               )}
               <span>{THEME_LABELS[readerSettings.theme]}</span>
             </button>
+
+            <PWAInstallButton />
           </div>
         </div>
       </div>
@@ -540,6 +545,7 @@ export default function App() {
               )}
               <span>{THEME_LABELS[readerSettings.theme]}</span>
             </button>
+            <PWAInstallButton compact />
           </div>
         </div>
 
@@ -944,6 +950,8 @@ export default function App() {
         onClose={() => setSearchOpen(false)}
         onSelectArticle={openArticle}
       />
+
+      <OfflineIndicator />
     </div>
   );
 }
