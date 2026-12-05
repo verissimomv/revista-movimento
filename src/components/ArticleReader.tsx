@@ -3,17 +3,24 @@ import {
   Bookmark,
   Check,
   ExternalLink,
+  Loader2,
   Maximize2,
   Minimize2,
   Minus,
+  Pause,
+  Play,
   Plus,
   Share2,
+  SkipBack,
+  SkipForward,
   Square,
   Type,
   Volume2,
+  X,
 } from 'lucide-react';
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatFullDatePt, formatRelativeDatePt } from '../lib/api';
+import { buildArticleSpeechChunks, fetchTtsAudioBlob, SILENT_WAV_DATA_URI } from '../lib/tts';
 import type {
   ArticleDetail,
   ArticleSummary,
@@ -104,26 +111,70 @@ export function ArticleReader({
   const [showTypeMenu, setShowTypeMenu] = useState(false);
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
-  const [isSpeaking, setIsSpeaking] = useState(false);
-  const [speechSupported, setSpeechSupported] = useState(false);
+  const [speechStatus, setSpeechStatus] = useState<'idle' | 'loading' | 'playing' | 'paused' | 'error'>('idle');
+  const [speechError, setSpeechError] = useState<string | null>(null);
+  const [currentChunkIndex, setCurrentChunkIndex] = useState(0);
+  const [playbackRate, setPlaybackRate] = useState<1 | 1.25 | 1.5>(1);
   const articleRef = useRef<HTMLElement | null>(null);
   const typeMenuRef = useRef<HTMLDivElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const speechSessionRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const chunkUrlCacheRef = useRef<Map<number, string>>(new Map());
+  const chunkPromiseCacheRef = useRef<Map<number, Promise<string>>>(new Map());
+  const playbackRateRef = useRef<number>(1);
 
   const activeArticle = articleDetail ?? articleSummary;
 
-  useEffect(() => {
-    setSpeechSupported(typeof window !== 'undefined' && 'speechSynthesis' in window);
+  const speechChunks = useMemo(() => {
+    if (!articleDetail) return [];
+    return buildArticleSpeechChunks(articleDetail);
+  }, [articleDetail]);
+
+  const clearCachedAudioUrls = useCallback(() => {
+    for (const url of chunkUrlCacheRef.current.values()) {
+      URL.revokeObjectURL(url);
+    }
+    chunkUrlCacheRef.current.clear();
+    chunkPromiseCacheRef.current.clear();
   }, []);
 
-  // Stop speech synthesis on unmount or article switch
+  const stopSpeechPlayback = useCallback((resetIndex = true) => {
+    speechSessionRef.current += 1;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    const audio = audioRef.current;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    setSpeechStatus('idle');
+    setSpeechError(null);
+    if (resetIndex) {
+      setCurrentChunkIndex(0);
+    }
+  }, []);
+
+  // Stop audio and revoke blob URLs on unmount or article switch
   useEffect(() => {
     return () => {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-      setIsSpeaking(false);
+      stopSpeechPlayback(true);
+      clearCachedAudioUrls();
     };
-  }, [articleSummary.id]);
+  }, [articleSummary.id, stopSpeechPlayback, clearCachedAudioUrls]);
+
+  // Keep HTMLAudioElement playbackRate synchronized
+  useEffect(() => {
+    playbackRateRef.current = playbackRate;
+    if (audioRef.current) {
+      audioRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate]);
 
   // Close typography popover on outside click or Escape, and handle Focus Mode shortcuts
   useEffect(() => {
@@ -196,25 +247,191 @@ export function ArticleReader({
     );
   }, [articleDetail]);
 
-  const handleToggleSpeech = () => {
-    if (!speechSupported || !articleDetail) return;
-    const synth = window.speechSynthesis;
-    if (isSpeaking) {
-      synth.cancel();
-      setIsSpeaking(false);
+  const ensureAudioElement = useCallback(() => {
+    if (!audioRef.current) {
+      const el = new Audio();
+      el.preload = 'auto';
+      audioRef.current = el;
+    }
+    return audioRef.current;
+  }, []);
+
+  const unlockMobileAudio = useCallback(
+    (targetIndex: number) => {
+      const audio = ensureAudioElement();
+      if (chunkUrlCacheRef.current.has(targetIndex)) return;
+      audio.muted = true;
+      audio.src = SILENT_WAV_DATA_URI;
+      const playPromise = audio.play();
+      if (playPromise) {
+        playPromise
+          .then(() => {
+            if (audio.src === SILENT_WAV_DATA_URI) {
+              audio.pause();
+            }
+            audio.muted = false;
+          })
+          .catch(() => {
+            audio.muted = false;
+          });
+      } else {
+        audio.muted = false;
+      }
+    },
+    [ensureAudioElement]
+  );
+
+  const getOrFetchChunkUrl = useCallback(
+    async (index: number, signal?: AbortSignal): Promise<string> => {
+      const cached = chunkUrlCacheRef.current.get(index);
+      if (cached) return cached;
+
+      const existingPromise = chunkPromiseCacheRef.current.get(index);
+      if (existingPromise) return existingPromise;
+
+      const text = speechChunks[index];
+      if (!text) {
+        throw new Error('Trecho de áudio indisponível.');
+      }
+
+      const promise = fetchTtsAudioBlob(text, signal)
+        .then((blob) => {
+          const objectUrl = URL.createObjectURL(blob);
+          chunkUrlCacheRef.current.set(index, objectUrl);
+          chunkPromiseCacheRef.current.delete(index);
+          return objectUrl;
+        })
+        .catch((err) => {
+          chunkPromiseCacheRef.current.delete(index);
+          throw err;
+        });
+
+      chunkPromiseCacheRef.current.set(index, promise);
+      return promise;
+    },
+    [speechChunks]
+  );
+
+  const playChunkAt = useCallback(
+    async (index: number, sessionId: number) => {
+      if (index < 0 || index >= speechChunks.length) {
+        if (speechSessionRef.current === sessionId) {
+          stopSpeechPlayback(true);
+        }
+        return;
+      }
+
+      setCurrentChunkIndex(index);
+      setSpeechStatus('loading');
+      setSpeechError(null);
+
+      try {
+        const signal = abortControllerRef.current?.signal;
+        const objectUrl = await getOrFetchChunkUrl(index, signal);
+        if (speechSessionRef.current !== sessionId) return;
+
+        const audio = ensureAudioElement();
+        audio.onended = null;
+        audio.onerror = null;
+        audio.muted = false;
+        audio.src = objectUrl;
+        audio.playbackRate = playbackRateRef.current;
+
+        audio.onended = () => {
+          if (speechSessionRef.current !== sessionId) return;
+          void playChunkAt(index + 1, sessionId);
+        };
+
+        audio.onerror = () => {
+          if (speechSessionRef.current !== sessionId) return;
+          setSpeechStatus('error');
+          setSpeechError('Não foi possível reproduzir o áudio no navegador. Tente novamente.');
+        };
+
+        await audio.play();
+        if (speechSessionRef.current !== sessionId) {
+          audio.pause();
+          return;
+        }
+
+        setSpeechStatus('playing');
+
+        // Prefetch the next chunk in the background for seamless transitions
+        if (index + 1 < speechChunks.length && !chunkUrlCacheRef.current.has(index + 1)) {
+          void getOrFetchChunkUrl(index + 1, signal).catch(() => {
+            // Prefetch errors will be surfaced if the user actually reaches that chunk
+          });
+        }
+      } catch (err) {
+        if (speechSessionRef.current !== sessionId) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Não foi possível gerar o áudio da matéria. Tente novamente.';
+        setSpeechStatus('error');
+        setSpeechError(message);
+      }
+    },
+    [speechChunks, getOrFetchChunkUrl, ensureAudioElement, stopSpeechPlayback]
+  );
+
+  const startSpeechFrom = useCallback(
+    (startIndex: number) => {
+      if (!articleDetail || speechChunks.length === 0) return;
+
+      speechSessionRef.current += 1;
+      const sessionId = speechSessionRef.current;
+
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      abortControllerRef.current = new AbortController();
+
+      unlockMobileAudio(startIndex);
+      void playChunkAt(startIndex, sessionId);
+    },
+    [articleDetail, speechChunks.length, unlockMobileAudio, playChunkAt]
+  );
+
+  const handleToggleSpeech = useCallback(() => {
+    if (!articleDetail || speechChunks.length === 0) return;
+
+    if (speechStatus === 'idle' || speechStatus === 'error') {
+      const targetIndex = speechStatus === 'error' ? currentChunkIndex : 0;
+      startSpeechFrom(targetIndex);
       return;
     }
 
-    synth.cancel();
-    const textToRead = `${articleDetail.title}. Por ${articleDetail.authorName}. ${articleDetail.plainText}`;
-    const utterance = new SpeechSynthesisUtterance(textToRead.slice(0, 12000));
-    utterance.lang = 'pt-BR';
-    utterance.rate = 1.0;
-    utterance.onend = () => setIsSpeaking(false);
-    utterance.onerror = () => setIsSpeaking(false);
-    setIsSpeaking(true);
-    synth.speak(utterance);
-  };
+    if (speechStatus === 'loading') {
+      stopSpeechPlayback(false);
+      return;
+    }
+
+    const audio = audioRef.current;
+    if (speechStatus === 'playing' && audio) {
+      audio.pause();
+      setSpeechStatus('paused');
+      return;
+    }
+
+    if (speechStatus === 'paused' && audio) {
+      audio.playbackRate = playbackRateRef.current;
+      audio
+        .play()
+        .then(() => setSpeechStatus('playing'))
+        .catch(() => {
+          setSpeechStatus('error');
+          setSpeechError('Toque novamente para retomar a reprodução.');
+        });
+    }
+  }, [articleDetail, speechChunks.length, speechStatus, currentChunkIndex, startSpeechFrom, stopSpeechPlayback]);
+
+  const handleCyclePlaybackRate = useCallback(() => {
+    setPlaybackRate((prev) => (prev === 1 ? 1.25 : prev === 1.25 ? 1.5 : 1));
+  }, []);
+
+  const isSpeechActive = speechStatus !== 'idle';
 
   const handleShare = async () => {
     const shareUrl = activeArticle.link;
@@ -365,12 +582,42 @@ export function ArticleReader({
             />
           </div>
 
-          {/* Discreet floating exit & typography control */}
+          {/* Discreet floating exit, voice & typography control */}
           <div
-            className="fixed top-3 right-3 sm:top-5 sm:right-6 z-40 flex items-center gap-1 p-1 rounded-xl bg-[var(--surface-canvas)]/90 backdrop-blur-md border border-[var(--border-hairline)] shadow-sm opacity-80 hover:opacity-100 focus-within:opacity-100 transition-opacity duration-200"
+            className="fixed top-3 right-3 sm:top-5 sm:right-6 z-40 flex items-center gap-1 p-1 rounded-xl bg-[var(--surface-canvas)]/90 backdrop-blur-md border border-[var(--border-hairline)] shadow-sm opacity-85 hover:opacity-100 focus-within:opacity-100 transition-opacity duration-200"
             role="toolbar"
             aria-label="Controles de leitura focada"
           >
+            {articleDetail && speechChunks.length > 0 && (
+              <button
+                type="button"
+                onClick={handleToggleSpeech}
+                aria-label={
+                  speechStatus === 'playing'
+                    ? 'Pausar leitura guiada'
+                    : speechStatus === 'paused'
+                      ? 'Retomar leitura guiada'
+                      : speechStatus === 'loading'
+                        ? 'Cancelar carregamento da leitura guiada'
+                        : 'Iniciar leitura guiada'
+                }
+                aria-pressed={speechStatus === 'playing' || speechStatus === 'loading'}
+                className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-brand)] ${
+                  speechStatus === 'playing' || speechStatus === 'loading'
+                    ? 'bg-[var(--accent-brand)] text-white'
+                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]'
+                }`}
+              >
+                {speechStatus === 'loading' ? (
+                  <Loader2 className="w-[18px] h-[18px] animate-spin" aria-hidden="true" />
+                ) : speechStatus === 'playing' ? (
+                  <Pause className="w-[18px] h-[18px]" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="w-[18px] h-[18px]" aria-hidden="true" />
+                )}
+              </button>
+            )}
+
             <div className="relative" ref={typeMenuRef}>
               <button
                 type="button"
@@ -401,6 +648,85 @@ export function ArticleReader({
               <span>Sair do foco</span>
             </button>
           </div>
+
+          {/* Discreet bottom audio bar in Focus Mode when audio is active */}
+          {isSpeechActive && (
+            <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-md rounded-xl bg-[var(--surface-card)]/95 backdrop-blur-md border border-[var(--border-hairline)] shadow-lg px-3 py-2">
+              {speechStatus === 'error' ? (
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-[var(--accent-brand)] font-medium leading-snug">
+                    {speechError || 'Falha na narração.'}
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => startSpeechFrom(currentChunkIndex)}
+                      className="min-h-[36px] px-2.5 rounded-md bg-[var(--accent-brand)] text-white font-medium whitespace-nowrap cursor-pointer"
+                    >
+                      Tentar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => stopSpeechPlayback(false)}
+                      aria-label="Fechar aviso de áudio"
+                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={handleToggleSpeech}
+                      aria-label={speechStatus === 'playing' ? 'Pausar leitura guiada' : 'Retomar leitura guiada'}
+                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[var(--accent-brand)] text-white hover:bg-[var(--accent-brand-hover)] transition-colors cursor-pointer"
+                    >
+                      {speechStatus === 'loading' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      ) : speechStatus === 'playing' ? (
+                        <Pause className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <Play className="w-4 h-4" aria-hidden="true" />
+                      )}
+                    </button>
+                    <div className="pl-1.5 min-w-0">
+                      <div className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                        {speechStatus === 'loading'
+                          ? 'Preparando leitura guiada...'
+                          : speechStatus === 'paused'
+                            ? 'Leitura guiada pausada'
+                            : 'Leitura guiada'}
+                      </div>
+                      <div className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                        Parte {currentChunkIndex + 1} de {speechChunks.length}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleCyclePlaybackRate}
+                      aria-label={`Velocidade da leitura guiada: ${playbackRate}x`}
+                      className="min-h-[40px] px-2 rounded-lg text-xs font-medium tabular-nums text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                    >
+                      {playbackRate}x
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => stopSpeechPlayback(true)}
+                      aria-label="Parar leitura guiada"
+                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                    >
+                      <Square className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </>
       ) : (
         /* Compact sticky reader toolbar + progress hairline */
@@ -426,22 +752,42 @@ export function ArticleReader({
             </div>
 
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-              {speechSupported && articleDetail && (
+              {articleDetail && speechChunks.length > 0 && (
                 <button
                   type="button"
                   onClick={handleToggleSpeech}
-                  aria-label={isSpeaking ? 'Parar leitura em voz alta' : 'Ouvir artigo em voz alta'}
-                  aria-pressed={isSpeaking}
+                  aria-label={
+                    speechStatus === 'playing'
+                      ? 'Pausar leitura guiada'
+                      : speechStatus === 'paused'
+                        ? 'Retomar leitura guiada'
+                        : speechStatus === 'loading'
+                          ? 'Cancelar carregamento da leitura guiada'
+                          : 'Iniciar leitura guiada'
+                  }
+                  aria-pressed={speechStatus === 'playing' || speechStatus === 'loading'}
                   className={`min-h-[44px] min-w-[44px] sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-brand)] ${
-                    isSpeaking
+                    speechStatus === 'playing' || speechStatus === 'loading'
                       ? 'bg-[var(--accent-brand)] text-white'
-                      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]'
+                      : speechStatus === 'paused'
+                        ? 'bg-[var(--surface-subtle)] text-[var(--accent-brand)]'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]'
                   }`}
                 >
-                  {isSpeaking ? (
+                  {speechStatus === 'loading' ? (
                     <>
-                      <Square className="w-4 h-4" aria-hidden="true" />
-                      <span className="hidden sm:inline">Parar</span>
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      <span className="hidden sm:inline">Carregando</span>
+                    </>
+                  ) : speechStatus === 'playing' ? (
+                    <>
+                      <Pause className="w-4 h-4" aria-hidden="true" />
+                      <span className="hidden sm:inline">Pausar</span>
+                    </>
+                  ) : speechStatus === 'paused' ? (
+                    <>
+                      <Play className="w-4 h-4" aria-hidden="true" />
+                      <span className="hidden sm:inline">Continuar</span>
                     </>
                   ) : (
                     <>
@@ -516,6 +862,132 @@ export function ArticleReader({
               </button>
             </div>
           </div>
+
+          {/* Integrated voice player bar inside sticky reader header when active */}
+          {isSpeechActive && (
+            <div
+              role="region"
+              aria-label="Controles da leitura guiada"
+              className="border-t border-[var(--border-hairline)] bg-[var(--surface-subtle)]/75"
+            >
+              <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-2">
+                {speechStatus === 'error' ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
+                    <span className="text-[var(--accent-brand)] font-medium">
+                      {speechError || 'Não foi possível reproduzir a leitura guiada.'}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => startSpeechFrom(currentChunkIndex)}
+                        className="min-h-[38px] px-3 rounded-lg bg-[var(--accent-brand)] text-white text-xs font-medium hover:bg-[var(--accent-brand-hover)] transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        Tentar novamente
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => stopSpeechPlayback(false)}
+                        aria-label="Fechar aviso da leitura guiada"
+                        className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-card)] transition-colors cursor-pointer"
+                      >
+                        <X className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 sm:gap-4">
+                    <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={handleToggleSpeech}
+                        aria-label={speechStatus === 'playing' ? 'Pausar leitura guiada' : 'Retomar leitura guiada'}
+                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[var(--accent-brand)] text-white hover:bg-[var(--accent-brand-hover)] transition-colors shrink-0 cursor-pointer"
+                      >
+                        {speechStatus === 'loading' ? (
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        ) : speechStatus === 'playing' ? (
+                          <Pause className="w-4 h-4" aria-hidden="true" />
+                        ) : (
+                          <Play className="w-4 h-4" aria-hidden="true" />
+                        )}
+                      </button>
+
+                      {speechChunks.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => startSpeechFrom(Math.max(0, currentChunkIndex - 1))}
+                            disabled={currentChunkIndex === 0}
+                            aria-label="Trecho anterior"
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-card)] disabled:opacity-35 transition-colors shrink-0 cursor-pointer"
+                          >
+                            <SkipBack className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              startSpeechFrom(Math.min(speechChunks.length - 1, currentChunkIndex + 1))
+                            }
+                            disabled={currentChunkIndex >= speechChunks.length - 1}
+                            aria-label="Próximo trecho"
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-card)] disabled:opacity-35 transition-colors shrink-0 cursor-pointer"
+                          >
+                            <SkipForward className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                        </>
+                      )}
+
+                      <div className="pl-1 min-w-0">
+                        <div className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                          {speechStatus === 'loading'
+                            ? 'Preparando leitura guiada...'
+                            : speechStatus === 'paused'
+                              ? 'Leitura guiada pausada'
+                              : 'Leitura guiada'}
+                        </div>
+                        <div className="flex items-center gap-2 text-[11px] text-[var(--ink-muted)] tabular-nums">
+                          <span>
+                            Parte {currentChunkIndex + 1} de {speechChunks.length}
+                          </span>
+                          <div
+                            aria-hidden="true"
+                            className="hidden sm:block w-24 h-1 rounded-full bg-[var(--border-hairline)] overflow-hidden"
+                          >
+                            <div
+                              className="h-full bg-[var(--accent-brand)] transition-all duration-300"
+                              style={{
+                                width: `${Math.round(((currentChunkIndex + 1) / Math.max(1, speechChunks.length)) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleCyclePlaybackRate}
+                        aria-label={`Velocidade da leitura: ${playbackRate}x`}
+                        title="Alterar velocidade da leitura"
+                        className="min-h-[40px] px-2.5 rounded-lg text-xs font-medium tabular-nums text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-card)] transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {playbackRate}x
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => stopSpeechPlayback(true)}
+                        aria-label="Encerrar leitura em voz alta"
+                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-card)] transition-colors cursor-pointer"
+                      >
+                        <Square className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

@@ -1,7 +1,9 @@
+import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { MAX_TTS_TEXT_LENGTH, synthesizeJovialPtBrSpeech, TtsServiceError } from './server/tts.ts';
 import {
   htmlToPlainText,
   isAllowedMovimentoImageUrl,
@@ -276,6 +278,40 @@ async function startServer() {
     } catch (err) {
       console.error(`Error fetching post ${postId}:`, err);
       return res.status(502).json({ error: 'Não foi possível carregar este artigo no momento.' });
+    }
+  });
+
+  // Server-side jovial Brazilian Portuguese text-to-speech endpoint (Gemini TTS)
+  app.post('/api/tts', async (req, res) => {
+    const rawText = req.body?.text;
+    if (typeof rawText !== 'string') {
+      return res.status(400).json({ error: 'Informe o texto para leitura em voz alta.' });
+    }
+
+    const cleaned = rawText.replace(/\s+/g, ' ').trim();
+    if (!cleaned) {
+      return res.status(400).json({ error: 'Texto vazio para leitura em voz alta.' });
+    }
+
+    if (cleaned.length > MAX_TTS_TEXT_LENGTH) {
+      return res.status(400).json({
+        error: `O trecho solicitado ultrapassa o limite de ${MAX_TTS_TEXT_LENGTH} caracteres.`,
+      });
+    }
+
+    try {
+      const { buffer, mimeType } = await synthesizeJovialPtBrSpeech(cleaned);
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Content-Length', String(buffer.byteLength));
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.send(buffer);
+    } catch (err) {
+      if (err instanceof TtsServiceError) {
+        return res.status(err.status).json({ error: err.message });
+      }
+      console.error('Unexpected /api/tts error:', err);
+      return res.status(500).json({ error: 'Erro interno ao gerar áudio da matéria.' });
     }
   });
 
